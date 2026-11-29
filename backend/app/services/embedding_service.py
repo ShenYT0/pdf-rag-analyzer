@@ -26,14 +26,26 @@ def _strip_v1(url: str) -> str:
     return url.rstrip("/").removesuffix("/v1")
 
 
-def _build_embeddings(model: str, api_key: str, base_url: str) -> Embeddings:
+# Models served by the official OpenAI API accept token-id arrays as input.
+# Third-party OpenAI-compatible providers (aihubmix, SiliconFlow, vLLM, ...)
+# usually only accept plain strings.
+_OPENAI_NATIVE_EMBEDDING_PREFIX = "text-embedding-"
+
+
+def _build_embeddings(
+    model: str,
+    api_key: str,
+    base_url: str,
+    batch_size: int = 64,
+) -> Embeddings:
     """
     Factory: return the appropriate LangChain Embeddings instance.
 
     Args:
-        model:    Model name
-        api_key:  API key (use "ollama" to select the local Ollama backend)
-        base_url: Base URL from config
+        model:      Model name
+        api_key:    API key (use "ollama" to select the local Ollama backend)
+        base_url:   Base URL from config
+        batch_size: Maximum number of texts per embedding request
 
     Returns:
         A LangChain Embeddings instance
@@ -47,11 +59,26 @@ def _build_embeddings(model: str, api_key: str, base_url: str) -> Embeddings:
         return OllamaEmbeddings(model=model, base_url=ollama_url)
     else:
         from langchain_openai import OpenAIEmbeddings
+
+        # langchain-openai defaults to check_embedding_ctx_length=True, which
+        # tokenizes every text with tiktoken and sends token-id arrays
+        # (``[[123, 456, ...]]``) as the ``input`` field. Only the official
+        # OpenAI API understands that format; most OpenAI-compatible providers
+        # answer with HTTP 400 "invalid content array type". Disable it for
+        # non-OpenAI models so plain strings are sent instead.
+        check_ctx_length = model.startswith(_OPENAI_NATIVE_EMBEDDING_PREFIX)
         logger.info(
-            "Embedding backend: OpenAI-compatible  model=%s  base_url=%s",
-            model, base_url,
+            "Embedding backend: OpenAI-compatible  model=%s  base_url=%s  "
+            "batch_size=%d  tokenized_input=%s",
+            model, base_url, batch_size, check_ctx_length,
         )
-        return OpenAIEmbeddings(model=model, api_key=api_key, base_url=base_url)
+        return OpenAIEmbeddings(
+            model=model,
+            api_key=api_key,
+            base_url=base_url,
+            chunk_size=batch_size,
+            check_embedding_ctx_length=check_ctx_length,
+        )
 
 
 class EmbeddingService:
@@ -68,6 +95,7 @@ class EmbeddingService:
             model=settings.EMBEDDING_MODEL,
             api_key=settings.EMBEDDING_API_KEY,
             base_url=settings.EMBEDDING_BASE_URL,
+            batch_size=settings.EMBEDDING_BATCH_SIZE,
         )
 
     async def embed_single(self, text: str) -> list[float]:

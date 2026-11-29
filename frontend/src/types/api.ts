@@ -25,10 +25,12 @@ export interface ChatRequest {
   query: string
   top_k?: number | null
   chat_id?: string | null
+  /** Prior turns of the conversation, oldest first. */
+  history?: ChatMessage[]
 }
 
 export interface ChatMessage {
-  role: string
+  role: 'user' | 'assistant'
   content: string
 }
 

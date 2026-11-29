@@ -119,6 +119,32 @@ class MilvusConnection:
         except Exception:
             return False
 
+    def _warn_if_dim_mismatch(self, client: MilvusClient, expected_dim: int) -> None:
+        """
+        Log a clear error when the existing collection was created for a
+        different vector size than the configured embedding model.
+
+        Milvus raises a cryptic "the length(...) of float data should divide
+        the dim(...)" error on insert, so surface the real cause up front.
+        """
+        try:
+            description = client.describe_collection(self.COLLECTION_NAME)
+            for field in description.get("fields", []):
+                if field.get("name") != "embedding":
+                    continue
+                actual_dim = field.get("params", {}).get("dim")
+                if actual_dim is not None and int(actual_dim) != expected_dim:
+                    logger.error(
+                        "Milvus collection '%s' has embedding dim=%s but "
+                        "EMBEDDING_DIMENSION=%d. Vector insert/search will fail. "
+                        "Set EMBEDDING_DIMENSION to match your embedding model and "
+                        "clear the collection (DELETE /api/pdfs) so it is recreated.",
+                        self.COLLECTION_NAME, actual_dim, expected_dim,
+                    )
+                return
+        except Exception as e:
+            logger.warning("Failed to inspect Milvus collection schema: %s", str(e))
+
     def ensure_collection(self) -> None:
         """Ensure the collection exists, create if it does not"""
         settings = get_settings()
@@ -126,6 +152,7 @@ class MilvusConnection:
 
         if self.COLLECTION_NAME in client.list_collections():
             logger.info("Milvus collection '%s' already exists", self.COLLECTION_NAME)
+            self._warn_if_dim_mismatch(client, settings.EMBEDDING_DIMENSION)
             return
 
         # Define schema

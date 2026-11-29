@@ -37,6 +37,7 @@ async def chat_completions(request: ChatRequest):
             query=request.query,
             top_k=request.top_k,
             chat_id=request.chat_id,
+            history=request.history,
         )
         return response
     except RuntimeError as e:
@@ -73,6 +74,7 @@ async def chat_stream(request: ChatRequest):
                 query=request.query,
                 top_k=request.top_k,
                 chat_id=request.chat_id,
+                history=request.history,
             ):
                 # SSE format: data: {json}\n\n
                 chunk_json = chunk.model_dump_json()

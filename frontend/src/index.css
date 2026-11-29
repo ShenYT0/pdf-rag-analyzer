@@ -270,6 +270,219 @@ body {
   background: var(--surface);
   border: 1px solid var(--border);
   border-bottom-left-radius: 4px;
+  white-space: normal;
+}
+
+/* ── Markdown Rendering (assistant messages) ── */
+
+.markdown-body {
+  overflow-wrap: anywhere;
+}
+
+.markdown-body > *:first-child {
+  margin-top: 0;
+}
+
+.markdown-body > *:last-child {
+  margin-bottom: 0;
+}
+
+.markdown-body p {
+  margin: 0 0 12px;
+}
+
+.markdown-body h1,
+.markdown-body h2,
+.markdown-body h3,
+.markdown-body h4,
+.markdown-body h5,
+.markdown-body h6 {
+  margin: 20px 0 10px;
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.markdown-body h1 { font-size: 1.4rem; }
+.markdown-body h2 { font-size: 1.25rem; }
+.markdown-body h3 { font-size: 1.1rem; }
+.markdown-body h4 { font-size: 1rem; }
+.markdown-body h5,
+.markdown-body h6 { font-size: 0.95rem; }
+
+.markdown-body ul,
+.markdown-body ol {
+  margin: 0 0 12px;
+  padding-left: 24px;
+}
+
+.markdown-body li {
+  margin: 4px 0;
+}
+
+.markdown-body li > p {
+  margin: 0 0 6px;
+}
+
+.markdown-body li > ul,
+.markdown-body li > ol {
+  margin: 4px 0;
+}
+
+.markdown-body strong {
+  font-weight: 700;
+}
+
+.markdown-body em {
+  font-style: italic;
+}
+
+.markdown-body del {
+  color: var(--text-muted);
+}
+
+.markdown-body a {
+  color: var(--primary-hover);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.markdown-body a:hover {
+  color: #a5b4fc;
+}
+
+.markdown-body blockquote {
+  margin: 0 0 12px;
+  padding: 6px 14px;
+  border-left: 3px solid var(--primary);
+  background: var(--primary-bg);
+  border-radius: 0 6px 6px 0;
+  color: var(--text-secondary);
+}
+
+.markdown-body blockquote > *:last-child {
+  margin-bottom: 0;
+}
+
+.markdown-body code {
+  font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace;
+  font-size: 0.875em;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: rgba(99, 102, 241, 0.14);
+  border: 1px solid rgba(99, 102, 241, 0.22);
+  color: #c7d2fe;
+}
+
+.markdown-body pre code {
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font-size: inherit;
+}
+
+.markdown-body pre {
+  margin: 0;
+  padding: 14px 16px;
+  overflow-x: auto;
+  background: #0b0d15;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  line-height: 1.6;
+  font-size: 0.85rem;
+}
+
+.md-code-block {
+  margin: 0 0 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  overflow: hidden;
+  background: #0b0d15;
+}
+
+.md-code-block pre {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  max-height: 480px;
+  overflow: auto;
+}
+
+.md-code-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px;
+  background: var(--surface2);
+  border-bottom: 1px solid var(--border);
+  font-size: 0.7rem;
+  color: var(--text-muted);
+}
+
+.md-code-lang {
+  text-transform: uppercase;
+  letter-spacing: 0.5px;
+  font-family: 'SFMono-Regular', Consolas, 'Liberation Mono', Menlo, monospace;
+}
+
+.md-code-copy {
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 2px 8px;
+  color: var(--text-secondary);
+  font-size: 0.7rem;
+  cursor: pointer;
+  transition: color 0.15s, border-color 0.15s;
+}
+
+.md-code-copy:hover:not(:disabled) {
+  color: var(--text);
+  border-color: var(--primary);
+}
+
+.md-code-copy:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.markdown-body table {
+  display: block;
+  width: max-content;
+  max-width: 100%;
+  margin: 0 0 12px;
+  overflow-x: auto;
+  border-collapse: collapse;
+  font-size: 0.85rem;
+}
+
+.markdown-body th,
+.markdown-body td {
+  padding: 6px 12px;
+  border: 1px solid var(--border);
+  text-align: left;
+}
+
+.markdown-body th {
+  background: var(--surface2);
+  font-weight: 600;
+}
+
+.markdown-body tr:nth-child(even) td {
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.markdown-body hr {
+  margin: 16px 0;
+  border: none;
+  border-top: 1px solid var(--border);
+}
+
+.markdown-body img {
+  max-width: 100%;
+  height: auto;
+  border-radius: var(--radius-sm);
 }
 
 .thinking {
@@ -414,7 +627,13 @@ body {
 .btn-send {
   background: var(--primary);
   color: white;
-  min-width: 72px;
+  min-width: 44px;
+  padding: 10px 14px;
+  font-size: 1rem;
+  line-height: 1.25;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
 }
 
 .btn-send:hover:not(:disabled) {
@@ -509,6 +728,51 @@ body {
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
   padding: 12px;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, box-shadow 0.15s;
+}
+
+.citation-card:hover {
+  background: var(--surface-hover);
+  border-color: var(--primary);
+}
+
+.citation-card:focus-visible {
+  outline: 2px solid var(--primary-hover);
+  outline-offset: 2px;
+}
+
+/* Expanded card: highlighted and shows the complete citation text */
+.citation-card.expanded {
+  background: var(--primary-bg);
+  border-color: var(--primary);
+  box-shadow: 0 0 0 1px var(--primary), 0 4px 16px rgba(99, 102, 241, 0.18);
+}
+
+.citation-card.expanded .citation-text {
+  display: block;
+  overflow: visible;
+  -webkit-line-clamp: unset;
+  color: var(--text);
+}
+
+.citation-chevron {
+  margin-left: auto;
+  flex: none;
+  font-size: 0.8rem;
+  line-height: 1;
+  color: var(--text-muted);
+  user-select: none;
+  transition: transform 0.15s, color 0.15s;
+}
+
+.citation-card:hover .citation-chevron,
+.citation-card.expanded .citation-chevron {
+  color: var(--primary-hover);
+}
+
+.citation-card.expanded .citation-chevron {
+  transform: rotate(180deg);
 }
 
 .citation-meta {
@@ -520,6 +784,7 @@ body {
 }
 
 .citation-score {
+  flex: none;
   font-size: 0.75rem;
   font-weight: 600;
   color: var(--warning);
@@ -531,6 +796,8 @@ body {
 .citation-source {
   font-size: 0.7rem;
   color: var(--text-muted);
+  min-width: 0;
+  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -540,6 +807,7 @@ body {
   font-size: 0.8rem;
   color: var(--text-secondary);
   line-height: 1.5;
+  overflow-wrap: anywhere;
   display: -webkit-box;
   -webkit-line-clamp: 4;
   -webkit-box-orient: vertical;

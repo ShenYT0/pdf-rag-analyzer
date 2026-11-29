@@ -1,24 +1,9 @@
 import { useState, useRef, useEffect, useCallback } from 'react'
 import { uploadPDF, chatStream, listPDFs, getCitations, deleteAllPDFs } from './api/client'
-import type { PDFListItem, CitationItemData } from './types/api'
-
-// ── Types ──
-
-interface Message {
-  id: string
-  role: 'user' | 'assistant'
-  content: string
-  citations?: CitationItemData[]
-  chat_id?: string
-  finished: boolean
-}
-
-interface ChatSession {
-  id: string
-  title: string
-  messages: Message[]
-  createdAt: string
-}
+import Markdown from './components/Markdown'
+import { clearStoredChatState, loadChatState, saveChatState } from './utils/chatStorage'
+import type { ChatMessage, PDFListItem, CitationItemData } from './types/api'
+import type { ChatSession, Message } from './types/chat'
 
 // ── Helpers ──
 
@@ -28,17 +13,46 @@ function genMsgId() {
   return `msg-${Date.now()}-${msgCounter}`
 }
 function genChatId() {
-  return `chat-${Date.now()}`
+  return `chat-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`
+}
+
+const UUID_PATTERN =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const CHUNK_ID_PATTERN = /^chunk[-_]/i
+
+/**
+ * Resolve a readable source name for a citation.
+ * The backend puts `file_id` into `source_file`, so map it back to the filename.
+ * Raw internal identifiers (file/chunk ids) are never shown to the user.
+ */
+function resolveCitationSource(
+  source: string | null | undefined,
+  pdfs: PDFListItem[],
+): string | null {
+  if (!source) return null
+
+  const matched = pdfs.find((pdf) => pdf.file_id === source)
+  if (matched) return matched.filename
+
+  if (UUID_PATTERN.test(source) || CHUNK_ID_PATTERN.test(source)) return null
+
+  return source
 }
 
 // ── App ──
 
 function App() {
-  const [sessions, setSessions] = useState<ChatSession[]>([])
-  const [activeSessionId, setActiveSessionId] = useState<string | null>(null)
+  // Restore conversations from localStorage exactly once, before the first render.
+  const [initialChatState] = useState(loadChatState)
+  const [sessions, setSessions] = useState<ChatSession[]>(initialChatState.sessions)
+  const [activeSessionId, setActiveSessionId] = useState<string | null>(
+    initialChatState.activeSessionId,
+  )
   const [input, setInput] = useState('')
   const [streaming, setStreaming] = useState(false)
   const [citations, setCitations] = useState<CitationItemData[]>([])
+  // Index of the expanded citation card; only one card can be expanded at a time.
+  const [expandedCitation, setExpandedCitation] = useState<number | null>(null)
   const [pdfFiles, setPdfFiles] = useState<PDFListItem[]>([])
   const [uploading, setUploading] = useState(false)
   const [showUploadMenu, setShowUploadMenu] = useState(false)
@@ -47,13 +61,25 @@ function App() {
   const abortRef = useRef<AbortController | null>(null)
   const msgEndRef = useRef<HTMLDivElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
+  // Latest active session, used to ignore late citation responses after
+  // starting a new chat or switching conversations.
+  const activeSessionIdRef = useRef<string | null>(null)
 
   const activeSession = sessions.find((s) => s.id === activeSessionId) ?? null
+
+  useEffect(() => {
+    activeSessionIdRef.current = activeSessionId
+  }, [activeSessionId])
 
   // Auto scroll
   useEffect(() => {
     msgEndRef.current?.scrollIntoView({ behavior: 'smooth' })
   }, [activeSession?.messages])
+
+  // Collapse the expanded citation whenever the reference list changes or closes
+  useEffect(() => {
+    setExpandedCitation(null)
+  }, [citations])
 
   // Load PDF list on mount
   useEffect(() => {
@@ -62,26 +88,76 @@ function App() {
       .catch(() => {})
   }, [])
 
-  // ── New Chat ──
-  const handleNewChat = useCallback(() => {
-    const newSession: ChatSession = {
-      id: genChatId(),
-      title: 'New Conversation',
-      messages: [],
-      createdAt: new Date().toISOString(),
+  // Persist conversations locally. Debounced so streaming tokens do not
+  // trigger a localStorage write for every chunk.
+  useEffect(() => {
+    const timer = window.setTimeout(() => saveChatState(sessions, activeSessionId), 250)
+    return () => window.clearTimeout(timer)
+  }, [sessions, activeSessionId])
+
+  // Flush immediately when the page is closed or refreshed. This keeps the
+  // latest streamed tokens even if the debounce timer has not fired yet.
+  useEffect(() => {
+    const flush = () => saveChatState(sessions, activeSessionId)
+    window.addEventListener('beforeunload', flush)
+    // pagehide also fires on mobile Safari when a page is backgrounded.
+    window.addEventListener('pagehide', flush)
+    return () => {
+      window.removeEventListener('beforeunload', flush)
+      window.removeEventListener('pagehide', flush)
     }
-    setSessions((prev) => [...prev, newSession])
-    setActiveSessionId(newSession.id)
-    setCitations([])
-    setInput('')
+  }, [sessions, activeSessionId])
+
+  // ── Stop the active stream and finalize the partial assistant message ──
+  const stopActiveStream = useCallback((sessionId: string | null) => {
+    abortRef.current?.abort()
+    abortRef.current = null
+    setStreaming(false)
+    if (!sessionId) return
+    setSessions((prev) =>
+      prev.map((s) => {
+        if (s.id !== sessionId) return s
+        const msgs = [...s.messages]
+        const last = msgs[msgs.length - 1]
+        if (last?.role === 'assistant' && !last.finished) {
+          msgs[msgs.length - 1] = {
+            ...last,
+            content: last.content || '⏹️ Response stopped.',
+            finished: true,
+          }
+        }
+        return { ...s, messages: msgs }
+      }),
+    )
   }, [])
 
-  // ── Switch Chat ──
-  const handleSwitchChat = useCallback((id: string) => {
-    setActiveSessionId(id)
+  // ── New Chat ──
+  // Mainstream behavior: open a blank draft instead of creating a session.
+  // The conversation is only added to the sidebar by handleSend when the
+  // user sends the first message, so repeated clicks never create empty chats.
+  const handleNewChat = useCallback(() => {
+    stopActiveStream(activeSessionId)
+    setActiveSessionId(null)
     setCitations([])
-    setStreaming(false)
-    abortRef.current?.abort()
+    setInput('')
+    // Drop empty conversations left behind by older versions.
+    setSessions((prev) => prev.filter((s) => s.messages.length > 0))
+  }, [activeSessionId, stopActiveStream])
+
+  // ── Switch Chat ──
+  const handleSwitchChat = useCallback(
+    (id: string) => {
+      if (id === activeSessionId) return
+      stopActiveStream(activeSessionId)
+      setActiveSessionId(id)
+      setCitations([])
+    },
+    [activeSessionId, stopActiveStream],
+  )
+
+  // ── Toggle citation card (accordion: expanding one collapses the others) ──
+  const toggleCitation = useCallback((index: number) => {
+    setExpandedCitation((prev) => (prev === index ? null : index))
   }, [])
 
   // ── Delete Chat ──
@@ -90,12 +166,13 @@ function App() {
       e.stopPropagation()
       setSessions((prev) => prev.filter((s) => s.id !== id))
       if (activeSessionId === id) {
+        stopActiveStream(null)
         const remaining = sessions.filter((s) => s.id !== id)
         setActiveSessionId(remaining.length > 0 ? remaining[remaining.length - 1].id : null)
         setCitations([])
       }
     },
-    [activeSessionId, sessions],
+    [activeSessionId, sessions, stopActiveStream],
   )
 
   // ── Update session title from first user message ──
@@ -150,6 +227,12 @@ function App() {
     const query = input.trim()
     if (!query || streaming) return
 
+    // Prior turns of this conversation, sent to the backend so follow-up
+    // questions keep their context. Empty/streaming placeholders are skipped.
+    const history: ChatMessage[] = (activeSession?.messages ?? [])
+      .filter((message) => message.content.trim() && (message.role === 'user' || message.finished))
+      .map((message) => ({ role: message.role, content: message.content }))
+
     // Create or use active session
     let sessionId = activeSessionId
     if (!sessionId) {
@@ -190,7 +273,9 @@ function App() {
     let streamChatId = ''
 
     abortRef.current = chatStream(
-      { query },
+      // The session id doubles as a stable chat_id, so citations and the
+      // backend's compaction cache stay attached to the same conversation.
+      { query, chat_id: sessionId, history },
       // onChunk
       (delta) => {
         updateLastAssistantMessage(sessionId, delta)
@@ -198,11 +283,18 @@ function App() {
       // onDone
       () => {
         setStreaming(false)
+        // Mark the answer finished before fetching citations, otherwise a
+        // quick follow-up could be sent while this turn still looks unfinished
+        // and would be excluded from the history payload.
+        updateLastAssistantMessage(sessionId, '', undefined, true)
         if (streamChatId) {
           getCitations(streamChatId)
             .then((res) => {
-              setCitations(res.citations)
               updateLastAssistantMessage(sessionId, '', res.citations, true)
+              // Only show the sidebar if the user is still on that conversation.
+              if (activeSessionIdRef.current === sessionId) {
+                setCitations(res.citations)
+              }
             })
             .catch(() => {
               console.warn('Failed to fetch citations')
@@ -222,6 +314,7 @@ function App() {
   }, [
     input,
     streaming,
+    activeSession,
     activeSessionId,
     addMessageToSession,
     updateSessionTitle,
@@ -277,6 +370,7 @@ function App() {
       setCitations([])
       setStreaming(false)
       abortRef.current?.abort()
+      clearStoredChatState()
     } catch (err) {
       console.error('Clear all failed:', err)
     } finally {
@@ -286,8 +380,10 @@ function App() {
 
   // ── Render ──
 
-  // **Landing Page**: No PDFs uploaded yet → show upload prompt
-  if (pdfFiles.length === 0) {
+  // **Landing Page**: No PDFs and no restored conversations → show upload
+  // prompt. Checking sessions too avoids flashing the landing page while the
+  // PDF list request is still in flight after a refresh.
+  if (pdfFiles.length === 0 && sessions.length === 0) {
     return (
       <div className="app">
         <div className="landing-page">
@@ -431,9 +527,15 @@ function App() {
                 </div>
                 <div className="message-content">
                   <div className="message-bubble">
-                    {msg.content || (msg.role === 'assistant' && !msg.finished ? (
-                      <span className="thinking">Thinking...</span>
-                    ) : null)}
+                    {msg.role === 'assistant' ? (
+                      msg.content ? (
+                        <Markdown content={msg.content} />
+                      ) : !msg.finished ? (
+                        <span className="thinking">Thinking...</span>
+                      ) : null
+                    ) : (
+                      msg.content
+                    )}
                   </div>
                   {/* Citations inline for last assistant message */}
                   {msg.role === 'assistant' && msg.citations && msg.citations.length > 0 && msg.finished && (
@@ -488,8 +590,10 @@ function App() {
             className="btn btn-send"
             onClick={handleSend}
             disabled={!input.trim() || streaming}
+            title={streaming ? 'Generating response…' : 'Send message'}
+            aria-label={streaming ? 'Generating response' : 'Send message'}
           >
-            {streaming ? '...' : 'Send'}
+            <span aria-hidden="true">{streaming ? '⏳' : '➤'}</span>
           </button>
         </div>
       </main>
@@ -506,19 +610,38 @@ function App() {
         </div>
         {citations.length > 0 ? (
           <div className="citation-list">
-            {citations.map((cit, i) => (
-              <div key={i} className="citation-card">
-                <div className="citation-meta">
-                  <span className="citation-score">
-                    Score: {(cit.score * 100).toFixed(0)}%
-                  </span>
-                  {cit.source_file && (
-                    <span className="citation-source">{cit.source_file}</span>
-                  )}
+            {citations.map((cit, i) => {
+              const isExpanded = expandedCitation === i
+              const source = resolveCitationSource(cit.source_file, pdfFiles)
+              return (
+                <div
+                  key={i}
+                  className={`citation-card${isExpanded ? ' expanded' : ''}`}
+                  role="button"
+                  tabIndex={0}
+                  aria-expanded={isExpanded}
+                  title={isExpanded ? 'Click to collapse' : 'Click to show the full text'}
+                  onClick={() => toggleCitation(i)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault()
+                      toggleCitation(i)
+                    }
+                  }}
+                >
+                  <div className="citation-meta">
+                    <span className="citation-score">
+                      Score: {(cit.score * 100).toFixed(0)}%
+                    </span>
+                    {source && (
+                      <span className="citation-source" title={source}>{source}</span>
+                    )}
+                    <span className="citation-chevron" aria-hidden="true">▾</span>
+                  </div>
+                  <p className="citation-text">{cit.content}</p>
                 </div>
-                <p className="citation-text">{cit.content}</p>
-              </div>
-            ))}
+              )
+            })}
           </div>
         ) : (
           <div className="citation-empty">

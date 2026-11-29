@@ -13,6 +13,8 @@ A **full-stack Knowledge Graph-based RAG (Retrieval-Augmented Generation)** syst
 - 🔗 **Knowledge Graph Construction** — LLM extracts entity-relation triples and stores them in Neo4j
 - 🔍 **Hybrid Graph RAG Retrieval** — Milvus vector search (Top-K) fused with Neo4j subgraph expansion
 - 💬 **Streaming Chat** — SSE streaming responses with real-time token delivery
+- 🧠 **Context-Aware Conversations** — Follow-up questions use the current chat's history; long histories are automatically summarized and compacted
+- 💾 **Local Chat Persistence** — Conversations survive page refreshes via browser `localStorage`
 - 📚 **Citation Panel** — Every answer links back to the source text chunks with similarity scores
 - 🔄 **Flexible AI Backend** — Set `API_KEY=ollama` for local [Ollama](https://ollama.com/) models, or any OpenAI-compatible API (OpenAI, GLM, vLLM, etc.)
 - 🐳 **One-command Docker deployment** — All services orchestrated via Docker Compose
@@ -102,6 +104,7 @@ OCR_BASE_URL=http://localhost:11434/v1
 EMBEDDING_MODEL=nomic-embed-text-v2-moe
 EMBEDDING_API_KEY=ollama
 EMBEDDING_BASE_URL=http://localhost:11434/v1
+# EMBEDDING_BATCH_SIZE=64   # max texts per embedding request (lower if provider rejects large batches)
 
 # ── LLM (chat + triple extraction) ──
 LLM_MODEL=llama3.2
@@ -121,7 +124,18 @@ MILVUS_PORT=19530
 # CHUNK_SIZE=500
 # CHUNK_OVERLAP=50
 # TOP_K=5
-# EMBEDDING_DIMENSION=768
+# EMBEDDING_DIMENSION=768   # MUST match your embedding model output size
+#                           # (nomic-embed-text-v2-moe=768, qwen3-embedding-0.6b=1024,
+#                           #  text-embedding-3-small=1536); clear data after changing
+
+# ── Chat Context (optional) ──
+# History is measured in characters as a lightweight token proxy.
+# Older turns are summarized once un-compacted history exceeds the max;
+# only the recent window is sent to the LLM verbatim.
+# CHAT_CONTEXT_MAX_CHARS=6000
+# CHAT_CONTEXT_RECENT_MAX_CHARS=2500
+# CHAT_CONTEXT_RECENT_MAX_MESSAGES=6
+# CHAT_SUMMARY_MAX_CHARS=800
 
 # ── File Upload ──
 # MAX_FILE_SIZE=52428800   # 50 MB
@@ -277,6 +291,28 @@ SSE stream / JSON response
 | `GET` | `/v1/system/stats` | System statistics (chunks, nodes, edges, PDFs) |
 | `GET` | `/docs` | Swagger UI interactive documentation |
 
+### Chat Request Body
+
+Both chat endpoints accept the current conversation's prior turns:
+
+```json
+{
+  "query": "What are its limitations?",
+  "chat_id": "chat-...",
+  "history": [
+    {"role": "user", "content": "Summarize the transformer architecture."},
+    {"role": "assistant", "content": "..."}
+  ]
+}
+```
+
+`chat_id` stays stable for the whole conversation, so citations and the
+backend's compaction cache remain attached to the same chat. When the
+un-compacted history exceeds `CHAT_CONTEXT_MAX_CHARS` (default 6000), older
+turns are summarized via the LLM and only a recent window is sent verbatim.
+Tune with `CHAT_CONTEXT_MAX_CHARS`, `CHAT_CONTEXT_RECENT_MAX_CHARS`,
+`CHAT_CONTEXT_RECENT_MAX_MESSAGES`, and `CHAT_SUMMARY_MAX_CHARS`.
+
 ### SSE Streaming Format
 
 Each `data:` event carries a JSON `StreamChunk`:
@@ -292,10 +328,14 @@ Each `data:` event carries a JSON `StreamChunk`:
 
 The React SPA has two views:
 
-**Landing page** (no PDFs uploaded yet)  
+**Landing page** (no PDFs and no saved conversations)<br>
 Upload prompt with feature highlights. Transitions to the chat interface after the first PDF is processed.
 
 **Chat interface**  
+Conversations are persisted in `localStorage` (`pdf-rag-analyzer:chat-state-v1`)
+and restored after a refresh, including the active conversation. Each request
+sends the current chat's history so follow-up questions keep their context.
+
 Three-panel layout:
 - **Left sidebar** — Chat session history, PDF upload button, uploaded PDF list, "Clear All Data" button
 - **Main area** — Message thread with streaming "Thinking…" indicator; citation toggle button per assistant message

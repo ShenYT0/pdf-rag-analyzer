@@ -101,18 +101,30 @@ if [ -f /proc/meminfo ]; then
 fi
 
 # Disk space
-DISK_AVAIL=$(df -BG "$SCRIPT_DIR" 2>/dev/null | awk 'NR==2{gsub("G","",$4); print $4}' || echo 0)
+DISK_AVAIL=$(df -Pk "$SCRIPT_DIR" 2>/dev/null | awk 'NR==2 {printf "%d", $4 / 1048576}')
 info "Disk space available in project directory: ${DISK_AVAIL} GB"
+
 if [ "${DISK_AVAIL:-0}" -lt 10 ] 2>/dev/null; then
     warn "Less than 10 GB free — consider freeing disk space before starting"
 fi
 
 # vm.max_map_count (required by Milvus / Elasticsearch)
-MAX_MAP=$(cat /proc/sys/vm/max_map_count 2>/dev/null || echo 0)
+OS_TYPE=$(uname -s)
+
+if [[ "$OS_TYPE" == "Darwin" ]]; then
+    # Check inside Docker's Linux VM
+    MAX_MAP=$(docker run --rm --entrypoint sh \
+        milvusdb/milvus:v2.5.0 \
+        -c 'cat /proc/sys/vm/max_map_count' 2>/dev/null || echo 0)
+else
+    # Native Linux
+    MAX_MAP=$(cat /proc/sys/vm/max_map_count 2>/dev/null || echo 0)
+fi
+
 if [ "${MAX_MAP:-0}" -lt 262144 ]; then
     warn "vm.max_map_count=${MAX_MAP} (Milvus requires >= 262144)"
-    warn "Fix temporarily : sudo sysctl -w vm.max_map_count=262144"
-    warn "Fix permanently : echo 'vm.max_map_count=262144' | sudo tee -a /etc/sysctl.conf"
+    warn "On Linux, fix temporarily: sudo sysctl -w vm.max_map_count=262144"
+    warn "On Docker Desktop, check the Linux VM configuration."
 fi
 
 # =============================================================================

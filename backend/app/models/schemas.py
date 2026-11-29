@@ -3,7 +3,7 @@ Pydantic Data Models - Defines all API request/response structures
 """
 
 from pydantic import BaseModel, Field
-from typing import Optional
+from typing import Literal, Optional
 from datetime import datetime
 
 
@@ -32,17 +32,21 @@ class PDFUploadResponse(BaseModel):
 
 # ────────────────── Chat ──────────────────
 
+class ChatMessage(BaseModel):
+    """Single chat message"""
+    role: Literal["user", "assistant"]
+    content: str = Field(..., min_length=1)
+
+
 class ChatRequest(BaseModel):
     """Chat request"""
     query: str = Field(..., min_length=1, description="User query content")
     top_k: Optional[int] = Field(None, description="Number of Top-K similar text chunks to retrieve")
     chat_id: Optional[str] = Field(None, description="Session ID for tracking context")
-
-
-class ChatMessage(BaseModel):
-    """Single chat message"""
-    role: str
-    content: str
+    history: list[ChatMessage] = Field(
+        default_factory=list,
+        description="Prior conversation turns, oldest first",
+    )
 
 
 class ChatResponse(BaseModel):

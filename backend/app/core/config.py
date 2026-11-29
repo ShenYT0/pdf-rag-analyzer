@@ -21,6 +21,9 @@ class Settings(BaseSettings):
     EMBEDDING_MODEL: str = "nomic-embed-text-v2-moe"
     EMBEDDING_API_KEY: str = ""
     EMBEDDING_BASE_URL: str = "http://localhost:11434/v1"
+    # Maximum number of texts sent in a single embedding request.
+    # Lower this if your provider rejects large batches.
+    EMBEDDING_BATCH_SIZE: int = 64
 
     # ── LLM Configuration ──
     LLM_MODEL: str = "llama3.2"
@@ -50,6 +53,15 @@ class Settings(BaseSettings):
     CHUNK_OVERLAP: int = 50
     TOP_K: int = 5
     EMBEDDING_DIMENSION: int = 768
+
+    # ── Chat Context Parameters ──
+    # History is measured in characters (a lightweight token proxy).
+    # Once the un-compacted history exceeds the max, older turns are
+    # summarized, keeping only a bounded recent window in the prompt.
+    CHAT_CONTEXT_MAX_CHARS: int = 6000
+    CHAT_CONTEXT_RECENT_MAX_CHARS: int = 2500
+    CHAT_CONTEXT_RECENT_MAX_MESSAGES: int = 6
+    CHAT_SUMMARY_MAX_CHARS: int = 800
 
     model_config = {
         "env_file": str(Path(__file__).resolve().parent.parent.parent / ".env"),

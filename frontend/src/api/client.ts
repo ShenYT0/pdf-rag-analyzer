@@ -82,6 +82,14 @@ export function chatStream(
   onChatId?: (chatId: string) => void,
 ): AbortController {
   const controller = new AbortController()
+  // The backend emits a finished chunk and then closes the stream. Notify
+  // the caller only once so citations are not fetched twice.
+  let doneNotified = false
+  const notifyDone = () => {
+    if (doneNotified) return
+    doneNotified = true
+    onDone()
+  }
 
   fetch(`${BASE_URL}/v1/chat/stream`, {
     method: 'POST',
@@ -111,22 +119,33 @@ export function chatStream(
         buffer = lines.pop() || ''
 
         for (const line of lines) {
-          if (line.startsWith('data: ')) {
-            const jsonStr = line.slice(6)
-            try {
-              const chunk = JSON.parse(jsonStr)
-              // Forward the chat_id from the first chunk to the caller
-              if (chunk.chat_id && onChatId) {
-                onChatId(chunk.chat_id)
-              }
-              if (chunk.finished) {
-                onDone()
-              } else if (chunk.delta) {
-                onChunk(chunk.delta)
-              }
-            } catch {
-              // Skip malformed chunks
-            }
+          if (!line.startsWith('data: ')) continue
+
+          let chunk: {
+            chat_id?: string
+            delta?: string
+            finished?: boolean
+            error?: string
+          }
+          try {
+            chunk = JSON.parse(line.slice(6))
+          } catch {
+            // Skip malformed chunks
+            continue
+          }
+
+          // The backend reports failures as {"error": "..."} events.
+          if (chunk.error) {
+            throw new Error(chunk.error)
+          }
+          // Forward the chat_id from the first chunk to the caller
+          if (chunk.chat_id && onChatId) {
+            onChatId(chunk.chat_id)
+          }
+          if (chunk.finished) {
+            notifyDone()
+          } else if (chunk.delta) {
+            onChunk(chunk.delta)
           }
         }
       }
@@ -135,18 +154,25 @@ export function chatStream(
       if (buffer.startsWith('data: ')) {
         try {
           const chunk = JSON.parse(buffer.slice(6))
+          if (chunk.error) {
+            throw new Error(String(chunk.error))
+          }
           if (!chunk.finished && chunk.delta) {
             onChunk(chunk.delta)
           }
-        } catch {
-          // Skip malformed
+        } catch (err) {
+          if (err instanceof SyntaxError) {
+            // Skip malformed
+          } else {
+            throw err
+          }
         }
       }
 
-      onDone()
+      notifyDone()
     })
     .catch((err) => {
-      if (err.name !== 'AbortError') {
+      if (!doneNotified && err.name !== 'AbortError') {
         onError(err instanceof Error ? err : new Error(String(err)))
       }
     })

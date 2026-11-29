@@ -75,7 +75,7 @@ services:
       ETCD_SNAPSHOT_COUNT: "50000"
     volumes:
       - etcd_data:/etcd
-    command: etcd --advertise-client-urls=http://127.0.0.1:2379 --listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
+    command: etcd --advertise-client-urls=http://milvus-etcd:2379 --listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
     healthcheck:
       test: ["CMD", "etcdctl", "endpoint", "health"]
       interval: 30s
@@ -84,11 +84,11 @@ services:
     restart: unless-stopped
 
   milvus-minio:
-    image: minio/minio:latest
+    image: milvusdb/minio:RELEASE.2024-12-18T13-15-44Z
     container_name: pdf-rag-minio
     environment:
-      MINIO_ACCESS_KEY: minioadmin
-      MINIO_SECRET_KEY: minioadmin
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
     ports:
       - "9001:9001"
       - "9000:9000"

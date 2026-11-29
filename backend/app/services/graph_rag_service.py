@@ -6,6 +6,7 @@ Integrates the complete pipeline: OCR → Chunking → Vectorization → Graph C
 
 import uuid
 import asyncio
+import hashlib
 from datetime import datetime
 from typing import AsyncGenerator, Optional
 from langchain_core.prompts import ChatPromptTemplate
@@ -15,6 +16,7 @@ from app.core.logger import logger
 from app.models.schemas import (
     PDFUploadResponse,
     ChatResponse,
+    ChatMessage,
     StreamChunk,
     CitationsResponse,
     CitationItem,
@@ -39,6 +41,10 @@ class GraphRAGService:
 
     # In-memory store for chat citation records (chat_id -> citations)
     _chat_citations: dict[str, list[dict]] = {}
+
+    # In-memory cache for compacted conversation summaries.
+    # chat_id -> {"summary": str, "summarized_count": int, "digest": str}
+    _chat_summaries: dict[str, dict] = {}
 
     # LangChain ChatPromptTemplate for RAG (used for reference/extension)
     _rag_prompt = ChatPromptTemplate.from_messages([
@@ -196,6 +202,228 @@ class GraphRAGService:
 
         return "\n".join(context_parts) if context_parts else "No relevant context found"
 
+    # ────────────────── Conversation History & Compaction ──────────────────
+
+    @staticmethod
+    def _normalize_history(history: list[ChatMessage]) -> list[dict]:
+        """Keep only well-formed user/assistant turns with non-empty content."""
+        normalized: list[dict] = []
+        for message in history:
+            content = (message.content or "").strip()
+            if message.role not in ("user", "assistant") or not content:
+                continue
+            normalized.append({"role": message.role, "content": content})
+        return normalized
+
+    @staticmethod
+    def _history_digest(messages: list[dict]) -> str:
+        """Stable fingerprint used to validate the in-memory summary cache."""
+        hasher = hashlib.sha256()
+        for message in messages:
+            hasher.update(message["role"].encode("utf-8"))
+            hasher.update(b"\x00")
+            hasher.update(message["content"].encode("utf-8"))
+            hasher.update(b"\x00")
+        return hasher.hexdigest()
+
+    def _select_recent_history(self, history: list[dict]) -> tuple[int, list[dict]]:
+        """
+        Decide how much history to keep verbatim.
+
+        Returns:
+            (split index, recent messages). A split index of 0 means the whole
+            history fits within CHAT_CONTEXT_MAX_CHARS and needs no summary.
+        """
+        settings = get_settings()
+        total_chars = sum(len(message["content"]) for message in history)
+        if total_chars <= settings.CHAT_CONTEXT_MAX_CHARS:
+            return 0, history
+
+        cutoff = len(history)
+        recent_chars = 0
+        recent_count = 0
+
+        # Walk backwards until the recent-window budgets are reached. At least
+        # the latest message is always kept, even if it alone is very long.
+        while cutoff > 0 and recent_count < settings.CHAT_CONTEXT_RECENT_MAX_MESSAGES:
+            message_chars = len(history[cutoff - 1]["content"])
+            if (
+                recent_count > 0
+                and recent_chars + message_chars > settings.CHAT_CONTEXT_RECENT_MAX_CHARS
+            ):
+                break
+            cutoff -= 1
+            recent_chars += message_chars
+            recent_count += 1
+
+        # If every message landed in the recent window, still leave one turn
+        # outside it so the older context can be compressed.
+        if cutoff == 0 and len(history) > 1:
+            cutoff = 1
+
+        return cutoff, history[cutoff:]
+
+    @staticmethod
+    def _fallback_summary(
+        previous_summary: str,
+        messages: list[dict],
+        max_chars: int,
+    ) -> str:
+        """Deterministic fallback used when the summarization LLM is unavailable."""
+        parts: list[str] = []
+        if previous_summary.strip():
+            parts.append(previous_summary.strip())
+        for message in messages:
+            label = "User" if message["role"] == "user" else "Assistant"
+            parts.append(f"{label}: {message['content']}")
+
+        text = "\n".join(parts).strip()
+        if not text:
+            return ""
+        if max_chars <= 1:
+            return text[:max_chars]
+        if len(text) <= max_chars:
+            return text
+        return text[: max_chars - 1].rstrip() + "…"
+
+    async def _prepare_history(
+        self,
+        chat_id: str,
+        history: list[dict],
+    ) -> tuple[list[dict], Optional[str]]:
+        """
+        Compress older turns into a summary and return (recent history, summary).
+
+        Summaries are cached per chat and updated incrementally, so a long
+        conversation is only summarized again after the recent window grows
+        past the configured budget.
+        """
+        settings = get_settings()
+        cutoff, recent = self._select_recent_history(history)
+        if cutoff <= 0:
+            return recent, None
+
+        cached = self._chat_summaries.get(chat_id)
+        cached_count = 0
+        previous_summary = ""
+
+        if cached and cached["summarized_count"] <= cutoff:
+            candidate_count = int(cached["summarized_count"])
+            if self._history_digest(history[:candidate_count]) == cached["digest"]:
+                cached_count = candidate_count
+                previous_summary = str(cached["summary"])
+
+        if cached_count == cutoff:
+            return recent, previous_summary
+
+        segment = history[cached_count:cutoff]
+        try:
+            summary = await get_llm_service().summarize_conversation(
+                messages=segment,
+                previous_summary=previous_summary,
+                max_chars=settings.CHAT_SUMMARY_MAX_CHARS,
+            )
+        except Exception as e:
+            logger.warning(
+                "History compaction failed for chat_id=%s, using fallback: %s",
+                chat_id, str(e),
+            )
+            summary = ""
+
+        if not summary:
+            summary = self._fallback_summary(
+                previous_summary, segment, settings.CHAT_SUMMARY_MAX_CHARS
+            )
+
+        self._chat_summaries[chat_id] = {
+            "summary": summary,
+            "summarized_count": cutoff,
+            "digest": self._history_digest(history[:cutoff]),
+        }
+        logger.info(
+            "Compacted conversation: chat_id=%s summarized=%d recent=%d recent_chars=%d",
+            chat_id,
+            cutoff,
+            len(history) - cutoff,
+            sum(len(message["content"]) for message in recent),
+        )
+        return recent, summary or None
+
+    @staticmethod
+    def _build_retrieval_query(query: str, history: list[dict]) -> str:
+        """
+        Include the most recent user turn in the vector-search query so
+        elliptical follow-ups ("what about its limitations?") still retrieve
+        relevant chunks. The final answer prompt keeps the full history.
+        """
+        recent_user_messages = [
+            message["content"] for message in history if message["role"] == "user"
+        ][-1:]
+        if not recent_user_messages:
+            return query
+
+        combined = "\n".join(recent_user_messages + [query])
+        return combined[-1200:]
+
+    @staticmethod
+    def _build_llm_messages(
+        query: str,
+        context_str: str,
+        history: list[dict],
+        summary: Optional[str],
+    ) -> list[dict]:
+        """Assemble system prompt + compressed memory + history + current query."""
+        system_content = (
+            "You are a professional knowledge Q&A assistant. Please answer the user's question based on the retrieved context information below.\n"
+            "Requirements:\n"
+            "1. Prioritize using information from the context to answer\n"
+            "2. Use the conversation history to understand follow-up questions, pronouns, and references\n"
+            "3. If context information is insufficient, you may supplement with your knowledge, but clarify this\n"
+            "4. Answers should be accurate, clear, and well-structured\n"
+            "5. If you cannot answer, please honestly state so\n\n"
+            f"Context information:\n{context_str}"
+        )
+
+        messages: list[dict] = [{"role": "system", "content": system_content}]
+        if summary:
+            messages.append({
+                "role": "system",
+                "content": (
+                    "Summary of the earlier conversation (use it to maintain continuity):\n"
+                    f"{summary}"
+                ),
+            })
+        messages.extend(history)
+        messages.append({"role": "user", "content": query})
+        return messages
+
+    async def _prepare_chat_context(
+        self,
+        query: str,
+        top_k: Optional[int],
+        chat_id: str,
+        history: list[ChatMessage],
+    ) -> tuple[list[dict], GraphContext, list[dict], Optional[str]]:
+        """Normalize history, retrieve context, and compact old turns in parallel."""
+        normalized = self._normalize_history(history)
+        current_query = query.strip()
+
+        # Defensive: never duplicate the current question if a client includes
+        # it in history as well.
+        if (
+            normalized
+            and normalized[-1]["role"] == "user"
+            and normalized[-1]["content"] == current_query
+        ):
+            normalized = normalized[:-1]
+
+        retrieval_query = self._build_retrieval_query(current_query, normalized)
+        (search_results, graph_context), (recent_history, summary) = await asyncio.gather(
+            self._retrieve_context(retrieval_query, top_k=top_k or get_settings().TOP_K),
+            self._prepare_history(chat_id, normalized),
+        )
+        return search_results, graph_context, recent_history, summary
+
     async def _retrieve_context(
         self,
         query: str,
@@ -246,7 +474,13 @@ class GraphRAGService:
 
         return search_results, graph_context
 
-    async def chat(self, query: str, top_k: Optional[int] = None, chat_id: Optional[str] = None) -> ChatResponse:
+    async def chat(
+        self,
+        query: str,
+        top_k: Optional[int] = None,
+        chat_id: Optional[str] = None,
+        history: Optional[list[ChatMessage]] = None,
+    ) -> ChatResponse:
         """
         Standard (non-streaming) Graph RAG chat
         Uses LangChain LCEL chain for generation
@@ -255,6 +489,7 @@ class GraphRAGService:
             query: User query
             top_k: Number of results to retrieve
             chat_id: Session ID
+            history: Prior conversation turns, oldest first
 
         Returns:
             ChatResponse
@@ -264,32 +499,17 @@ class GraphRAGService:
 
         logger.info("Received chat request: chat_id=%s, query=%s", chat_id, query[:50])
 
-        # Retrieve context
-        search_results, graph_context = await self._retrieve_context(query, top_k=top_k or get_settings().TOP_K)
+        # Retrieve context and compact long history in parallel
+        search_results, graph_context, recent_history, summary = await self._prepare_chat_context(
+            query, top_k, chat_id, history or []
+        )
 
         # Build context string
         context_str = self._build_rag_context(graph_context)
 
         # LLM generation via LangChain LCEL chain
         llm_service = get_llm_service()
-        messages = [
-            {
-                "role": "system",
-                "content": (
-                    "You are a professional knowledge Q&A assistant. Please answer the user's question based on the retrieved context information below.\n"
-                    "Requirements:\n"
-                    "1. Prioritize using information from the context to answer\n"
-                    "2. If context information is insufficient, you may supplement with your knowledge, but clarify this\n"
-                    "3. Answers should be accurate, clear, and well-structured\n"
-                    "4. If you cannot answer, please honestly state so\n\n"
-                    f"Context information:\n{context_str}"
-                ),
-            },
-            {
-                "role": "user",
-                "content": query,
-            },
-        ]
+        messages = self._build_llm_messages(query, context_str, recent_history, summary)
         answer = await llm_service.chat(messages)
 
         # Save citation info
@@ -297,7 +517,7 @@ class GraphRAGService:
             {
                 "chunk_id": r["chunk_id"],
                 "score": r["score"],
-                "content": r["content"][:200],  # Truncated for display
+                "content": r["content"],
                 "source_file": r.get("file_id", ""),
             }
             for r in search_results
@@ -316,6 +536,7 @@ class GraphRAGService:
         query: str,
         top_k: Optional[int] = None,
         chat_id: Optional[str] = None,
+        history: Optional[list[ChatMessage]] = None,
     ) -> AsyncGenerator[StreamChunk, None]:
         """
         Streaming (SSE) Graph RAG chat
@@ -325,6 +546,7 @@ class GraphRAGService:
             query: User query
             top_k: Number of results to retrieve
             chat_id: Session ID
+            history: Prior conversation turns, oldest first
 
         Yields:
             StreamChunk
@@ -334,15 +556,17 @@ class GraphRAGService:
 
         logger.info("Received streaming chat request: chat_id=%s, query=%s", chat_id, query[:50])
 
-        # Retrieve context
-        search_results, graph_context = await self._retrieve_context(query, top_k=top_k or get_settings().TOP_K)
+        # Retrieve context and compact long history in parallel
+        search_results, graph_context, recent_history, summary = await self._prepare_chat_context(
+            query, top_k, chat_id, history or []
+        )
 
         # Save citation info
         citations = [
             {
                 "chunk_id": r["chunk_id"],
                 "score": r["score"],
-                "content": r["content"][:200],
+                "content": r["content"],
                 "source_file": r.get("file_id", ""),
             }
             for r in search_results
@@ -354,24 +578,7 @@ class GraphRAGService:
 
         # Streaming generation via LangChain
         llm_service = get_llm_service()
-        messages = [
-            {
-                "role": "system",
-                "content": (
-                    "You are a professional knowledge Q&A assistant. Please answer the user's question based on the retrieved context information below.\n"
-                    "Requirements:\n"
-                    "1. Prioritize using information from the context to answer\n"
-                    "2. If context information is insufficient, you may supplement with your knowledge, but clarify this\n"
-                    "3. Answers should be accurate, clear, and well-structured\n"
-                    "4. If you cannot answer, please honestly state so\n\n"
-                    f"Context information:\n{context_str}"
-                ),
-            },
-            {
-                "role": "user",
-                "content": query,
-            },
-        ]
+        messages = self._build_llm_messages(query, context_str, recent_history, summary)
         async for delta in llm_service.chat_stream(messages):
             yield StreamChunk(chat_id=chat_id, delta=delta, finished=False)
 
@@ -481,8 +688,9 @@ class GraphRAGService:
         neo4j_service = get_neo4j_service()
         await neo4j_service.clear_all()
 
-        # 3. Clear in-memory chat citation cache
+        # 3. Clear in-memory chat citation and summary caches
         self._chat_citations.clear()
+        self._chat_summaries.clear()
 
         logger.info("All data has been cleared")
         return DeleteAllResponse(message="All data cleared successfully")

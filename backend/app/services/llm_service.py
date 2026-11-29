@@ -162,6 +162,79 @@ class LLMService:
             logger.error("LLM streaming request failed: %s", str(e))
             raise RuntimeError(f"LLM streaming service error: {str(e)}")
 
+    async def summarize_conversation(
+        self,
+        messages: list[dict],
+        previous_summary: str = "",
+        max_chars: int = 800,
+    ) -> str:
+        """
+        Compress older conversation turns into a compact memory summary.
+
+        The summary is fed back into later prompts so a long conversation
+        keeps its context without exceeding the model's context window.
+
+        Args:
+            messages: Older turns to compress [{"role": "...", "content": "..."}]
+            previous_summary: Summary produced by an earlier compaction pass
+            max_chars: Maximum length of the returned summary
+
+        Returns:
+            Updated summary text
+        """
+        if not messages and not previous_summary:
+            return ""
+
+        transcript_lines = []
+        for message in messages:
+            content = str(message.get("content", "")).strip()
+            if not content:
+                continue
+            label = "User" if message.get("role") == "user" else "Assistant"
+            transcript_lines.append(f"{label}: {content}")
+
+        transcript = "\n".join(transcript_lines)
+        # Defensive bound for clients that restore a very long history in
+        # one request. Normal incremental compaction never gets this large.
+        if len(transcript) > 16000:
+            transcript = "[Earlier turns omitted due to length]\n" + transcript[-16000:]
+
+        prompt = ChatPromptTemplate.from_messages([
+            (
+                "system",
+                "You compress conversation history for a document Q&A assistant. "
+                "Preserve the user's goals, key facts, entities, numbers, decisions, "
+                "and unresolved questions. Remove greetings, repetition, and "
+                "irrelevant details. Return only the updated summary, with no preamble.",
+            ),
+            (
+                "human",
+                "Previous summary:\n{previous_summary}\n\n"
+                "New conversation turns to merge:\n{transcript}\n\n"
+                "Write the updated summary in at most {max_chars} characters.",
+            ),
+        ])
+
+        try:
+            chain = prompt | self._llm_low_temp
+            response = await chain.ainvoke({
+                "previous_summary": previous_summary.strip() or "(none)",
+                "transcript": transcript or "(none)",
+                "max_chars": max_chars,
+            })
+            content = response.content if hasattr(response, "content") else str(response)
+            summary = str(content).strip()
+            if len(summary) > max_chars:
+                summary = summary[:max_chars].rstrip()
+            logger.info(
+                "Conversation summary generated: %d chars from %d messages",
+                len(summary), len(messages),
+            )
+            return summary
+        except Exception as e:
+            logger.error("Conversation summarization failed: %s", str(e))
+            raise RuntimeError(f"Conversation summarization error: {str(e)}")
+
     async def extract_triples(self, text: str) -> list[dict]:
         """
         Extract knowledge graph triples (entity-relation-entity) from text.

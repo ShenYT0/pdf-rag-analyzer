@@ -17,6 +17,22 @@ npm install
 
 ---
 
+## 💾 Local Persistence & Conversation Context
+
+- Conversations (sessions, messages, citations, and the active session) are
+  persisted to `localStorage` under `pdf-rag-analyzer:chat-state-v1`.
+- Refreshing or reopening the page restores the previous conversation.
+  In-flight streamed text is saved as a finalized message instead of an
+  endless "Thinking..." placeholder.
+- Every request sends the current conversation's prior turns to the backend,
+  so follow-up questions keep their context. The backend summarizes older
+  turns once the history exceeds the configured character budget
+  (`CHAT_CONTEXT_MAX_CHARS`, default 6000) and keeps only a recent window
+  verbatim. See `backend/.env.example` for the tuning options.
+- "Clear All Data" also removes the locally stored conversations.
+
+---
+
 ## 🧪 Test Mode (No Backend Needed)
 
 This mode uses **MSW (Mock Service Worker)** to intercept all API requests in the browser — no backend required.
@@ -47,8 +63,11 @@ Open **http://localhost:5173/** in your browser.
 2. Select any `.pdf` file → uploads instantly (mocked) → transitions to chat interface
 3. Type a question (e.g. "What is transformer?") → see streaming response
 4. After response completes → **Citation sidebar** slides in from the right
-5. Click "+ New Chat" to start another conversation
-6. Click "🗑️ Clear All Data" to reset everything → back to landing page
+5. Click any reference card to highlight it and reveal the full text (only one card stays expanded at a time)
+6. Click "+ New Chat" → returns to the blank welcome screen; the conversation is created in the sidebar only after you send the first message
+7. Refresh the page → the conversation and active session are restored from `localStorage`
+8. Ask a follow-up such as "What are its limitations?" → the prior turns are sent as context
+9. Click "🗑️ Clear All Data" to reset everything → back to landing page
 
 ---
 
@@ -108,12 +127,17 @@ frontend/
 ├── src/
 │   ├── api/
 │   │   └── client.ts           # API client (fetch wrapper)
+│   ├── components/
+│   │   └── Markdown.tsx        # Safe Markdown renderer for LLM replies
 │   ├── mocks/
 │   │   ├── browser.ts          # MSW worker setup
 │   │   ├── data.ts             # Mock data definitions
 │   │   └── handlers.ts         # MSW request handlers
 │   ├── types/
-│   │   └── api.ts              # TypeScript interfaces matching backend schemas
+│   │   ├── api.ts              # TypeScript interfaces matching backend schemas
+│   │   └── chat.ts             # Local chat session/message types
+│   ├── utils/
+│   │   └── chatStorage.ts      # localStorage persistence + state sanitizing
 │   ├── App.tsx                 # Main chat application
 │   ├── index.css               # Styles
 │   └── main.tsx                # Entry point
@@ -127,5 +151,6 @@ frontend/
 
 - **React 19** + **TypeScript** — UI framework
 - **Vite** — Build tool & dev server
+- **react-markdown + remark-gfm** — Renders LLM Markdown (headings, lists, tables, code blocks) safely
 - **MSW** — Mock Service Worker for API mocking
 - **CSS Variables** — Dark theme with custom properties
